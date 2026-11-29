@@ -1,0 +1,313 @@
+"""home-e connector for Home Assistant.
+
+Keeps an OUTBOUND, encrypted realtime connection from this Home Assistant to
+the home-e app, receives commands on it, runs them against Home Assistant
+(REST API, WebSocket API, Supervisor API) with the add-on's own Supervisor
+token, and posts each result back. Nothing is opened on the router.
+
+Pairing: while unpaired, the add-on announces itself to home-e with a random
+install id and a 6-digit code. The owner confirms it in the home-e app (found
+automatically on the same internet connection, or by typing the code shown
+here). The add-on then receives its private connector token.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import time
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import web
+
+VERSION = "1.0.0"
+DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
+OPTIONS_FILE = f"{DATA_DIR}/options.json"
+STATE_FILE = f"{DATA_DIR}/home_e.json"
+SUPERVISOR = os.environ.get("HOME_E_SUPERVISOR", "http://supervisor")
+CORE = f"{SUPERVISOR}/core"
+CORE_WS = SUPERVISOR.replace("http", "ws", 1) + "/core/websocket"
+TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [home-e] %(message)s")
+log = logging.getLogger("home-e")
+
+status = {"state": "starting", "code": None, "location": None, "detail": "", "since": time.time()}
+
+
+def set_status(state, detail=""):
+    if status["state"] != state or status["detail"] != detail:
+        status.update(state=state, detail=detail, since=time.time())
+        log.info("Κατάσταση: %s %s", state, detail)
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def server_base():
+    server = load_json(OPTIONS_FILE, {}).get("server") or "https://home-e.floot.app"
+    return server.rstrip("/") + "/_api"
+
+
+def auth_headers():
+    return {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+
+
+async def ha_info(session):
+    try:
+        async with session.get(f"{CORE}/api/config", headers=auth_headers(), timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                cfg = await r.json()
+                status["location"] = cfg.get("location_name")
+                return {"haVersion": str(cfg.get("version", ""))[:40], "locationName": str(cfg.get("location_name", ""))[:120]}
+    except Exception as e:  # Home Assistant may still be starting
+        log.debug("ha_info: %s", e)
+    return {}
+
+
+# ---------------------------------------------------------------- commands
+
+async def http_call(session, base, payload):
+    method = str(payload.get("method", "GET")).upper()
+    path = str(payload.get("path", ""))
+    if not path.startswith("/"):
+        raise ValueError("bad path")
+    body = payload.get("body")
+    async with session.request(
+        method,
+        base + path,
+        headers=auth_headers(),
+        data=None if body is None else json.dumps(body),
+        timeout=aiohttp.ClientTimeout(total=110),
+    ) as r:
+        return {"status": r.status, "body": await r.text()}
+
+
+async def ws_call(session, message):
+    async with session.ws_connect(CORE_WS, timeout=aiohttp.ClientWSTimeout(ws_close=10), max_msg_size=64 * 1024 * 1024) as ws:
+        first = await ws.receive_json(timeout=15)
+        if first.get("type") == "auth_required":
+            await ws.send_json({"type": "auth", "access_token": TOKEN})
+            ok = await ws.receive_json(timeout=15)
+            if ok.get("type") != "auth_ok":
+                raise RuntimeError("Home Assistant auth failed")
+        await ws.send_json({**message, "id": 1})
+        deadline = time.time() + 100
+        while time.time() < deadline:
+            msg = await ws.receive_json(timeout=max(1, deadline - time.time()))
+            if msg.get("id") == 1 and msg.get("type") == "result":
+                return {"success": bool(msg.get("success")), "result": msg.get("result"), "error": msg.get("error")}
+        raise TimeoutError("Home Assistant did not answer")
+
+
+seen_commands = {}
+
+
+async def run_command(session, conn, cmd):
+    cid = cmd.get("id")
+    if not cid:
+        return
+    now = time.time()
+    for k in [k for k, t in seen_commands.items() if now - t > 600]:
+        seen_commands.pop(k, None)
+    if cid in seen_commands:
+        return
+    seen_commands[cid] = now
+    kind = cmd.get("kind")
+    payload = cmd.get("payload") or {}
+    out = {"id": cid}
+    try:
+        if kind == "rest":
+            out.update(ok=True, result=await http_call(session, CORE, payload))
+        elif kind == "supervisor":
+            out.update(ok=True, result=await http_call(session, SUPERVISOR, payload))
+        elif kind == "ws":
+            out.update(ok=True, result=await ws_call(session, payload.get("message") or {}))
+        else:
+            out.update(ok=False, error=f"Άγνωστη εντολή: {kind}")
+    except Exception as e:
+        out.update(ok=False, error=f"{type(e).__name__}: {e}"[:3900])
+    for attempt in range(4):
+        try:
+            async with session.post(
+                f"{server_base()}/connector/result",
+                headers={"Authorization": f"Bearer {conn['token']}", "Content-Type": "application/json"},
+                data=json.dumps(out),
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as r:
+                if r.status < 500:
+                    return
+        except Exception as e:
+            log.warning("Αποστολή αποτελέσματος απέτυχε: %s", e)
+        await asyncio.sleep(1 + attempt * 2)
+
+
+# ---------------------------------------------------------------- pairing
+
+async def pair(session, state):
+    if not state.get("install_id"):
+        state["install_id"] = secrets.token_urlsafe(32)
+    if not state.get("pairing_code"):
+        state["pairing_code"] = f"{secrets.randbelow(900000) + 100000}"
+    save_state(state)
+    status["code"] = state["pairing_code"]
+    log.info("==============================================")
+    log.info(" Άνοιξε την εφαρμογή home-e → Σύνδεση.")
+    log.info(" Κωδικός σύνδεσης: %s", state["pairing_code"])
+    log.info("==============================================")
+    set_status("waiting", "Περιμένει επιβεβαίωση από την εφαρμογή home-e")
+    started = time.time()
+    while True:
+        try:
+            body = {"installId": state["install_id"], "pairingCode": state["pairing_code"], "addonVersion": VERSION}
+            body.update(await ha_info(session))
+            async with session.post(
+                f"{server_base()}/connector/hello",
+                json=body,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as r:
+                data = await r.json(content_type=None)
+            if data.get("status") == "paired" and data.get("token"):
+                state["token"] = data["token"]
+                state["connector_id"] = data.get("connectorId")
+                state.pop("pairing_code", None)
+                save_state(state)
+                status["code"] = None
+                log.info("Συνδέθηκε με την εφαρμογή home-e.")
+                return
+        except Exception as e:
+            set_status("waiting", f"Δεν απαντά η εφαρμογή home-e ({type(e).__name__}), ξαναδοκιμάζει…")
+        await asyncio.sleep(3 if time.time() - started < 1800 else 20)
+
+
+# ---------------------------------------------------------------- realtime
+
+async def connected_loop(session, state):
+    """Returns when the pairing was revoked."""
+    backoff = 1
+    while True:
+        try:
+            body = {"addonVersion": VERSION}
+            body.update(await ha_info(session))
+            async with session.post(
+                f"{server_base()}/connector/session",
+                headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"},
+                data=json.dumps(body),
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as r:
+                if r.status == 401:
+                    log.warning("Η σύνδεση ακυρώθηκε από την εφαρμογή home-e. Νέα σύζευξη…")
+                    for k in ("token", "connector_id"):
+                        state.pop(k, None)
+                    save_state(state)
+                    return
+                if r.status != 200:
+                    raise RuntimeError(f"session HTTP {r.status}")
+                sess = await r.json(content_type=None)
+
+            for cmd in sess.get("pending", []):
+                asyncio.create_task(run_command(session, state, cmd))
+
+            endpoint = sess["wssEndpoint"]
+            url = endpoint + ("&" if "?" in endpoint else "?") + "token=" + quote(sess["realtimeToken"])
+            async with session.ws_connect(url, autoping=True, max_msg_size=16 * 1024 * 1024) as ws:
+                await ws.send_json({"action": "subscribe", "channel": sess["channel"]})
+                await ws.send_json({"action": "subscribe", "channel": sess["presenceChannel"]})
+                await ws.send_json({"action": "ping", "id": 0})
+                set_status("connected", "Συνδεδεμένο με την εφαρμογή home-e")
+                backoff = 1
+                renew_at = time.time() + 50 * 60
+                last_rx = time.time()
+                ping_id = 0
+                while time.time() < renew_at:
+                    try:
+                        msg = await ws.receive(timeout=50)
+                    except asyncio.TimeoutError:
+                        if time.time() - last_rx > 130:
+                            raise RuntimeError("η σύνδεση σταμάτησε να απαντά")
+                        ping_id += 1
+                        await ws.send_json({"action": "ping", "id": ping_id})
+                        continue
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        last_rx = time.time()
+                        try:
+                            data = json.loads(msg.data)
+                        except ValueError:
+                            continue
+                        if data.get("channel") == sess["channel"]:
+                            payload = data.get("data") or {}
+                            if payload.get("type") == "cmd":
+                                asyncio.create_task(run_command(session, state, payload))
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                        raise RuntimeError("η σύνδεση έκλεισε")
+        except Exception as e:
+            set_status("reconnecting", f"Επανασύνδεση σε {backoff}s ({e})")
+            await asyncio.sleep(backoff)
+            backoff = min(60, backoff * 2)
+
+
+async def main_loop():
+    if not TOKEN:
+        set_status("error", "Λείπει το SUPERVISOR_TOKEN")
+        return
+    async with aiohttp.ClientSession() as session:
+        while True:
+            state = load_json(STATE_FILE, {})
+            if not state.get("token"):
+                await pair(session, state)
+            else:
+                await connected_loop(session, state)
+
+
+# ---------------------------------------------------------------- ingress page
+
+PAGE = """<!doctype html><html lang="el"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="5">
+<title>home-e</title><style>
+body{font-family:system-ui,sans-serif;background:#f6f3ee;color:#24303a;margin:0;padding:32px;text-align:center}
+.card{max-width:420px;margin:0 auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 2px 12px #0001}
+h1{font-size:22px;margin:0 0 8px}.code{font:700 44px ui-monospace,monospace;letter-spacing:6px;color:#c8761e;margin:18px 0}
+.ok{color:#2f7d4f;font-weight:600}p{line-height:1.5}</style></head><body><div class="card">
+<h1>home-e</h1>{body}</div></body></html>"""
+
+
+async def page(request):
+    if status["state"] == "connected":
+        body = f'<p class="ok">✓ Συνδεδεμένο</p><p>{status.get("location") or "Home Assistant"} ελέγχεται από την εφαρμογή home-e.</p>'
+    elif status.get("code"):
+        body = (
+            "<p>Άνοιξε την εφαρμογή <b>home-e</b> → <b>Σύνδεση</b> και πάτα <b>Σύνδεση</b>.</p>"
+            "<p>Αν δεν το βρει μόνη της, γράψε αυτόν τον κωδικό:</p>"
+            f'<div class="code">{status["code"]}</div>'
+        )
+    else:
+        body = f"<p>{status.get('detail') or 'Ξεκινάει…'}</p>"
+    return web.Response(text=PAGE.replace("{body}", body), content_type="text/html")
+
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", 8099).start()
+    log.info("home-e %s ξεκίνησε.", VERSION)
+    await main_loop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
