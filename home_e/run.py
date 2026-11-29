@@ -22,14 +22,31 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
 SUPERVISOR = os.environ.get("HOME_E_SUPERVISOR", "http://supervisor")
 CORE = f"{SUPERVISOR}/core"
 CORE_WS = SUPERVISOR.replace("http", "ws", 1) + "/core/websocket"
-TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+def _supervisor_token():
+    # s6-overlay v3 starts CMD with a clean environment: the Supervisor token
+    # lives in the container environment folder instead.
+    token = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HASSIO_TOKEN")
+    if token:
+        return token
+    for path in ("/run/s6/container_environment/SUPERVISOR_TOKEN", "/var/run/s6/container_environment/SUPERVISOR_TOKEN"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                value = f.read().strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    return ""
+
+
+TOKEN = _supervisor_token()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [home-e] %(message)s")
 log = logging.getLogger("home-e")
@@ -98,7 +115,7 @@ async def http_call(session, base, payload):
 
 
 async def ws_call(session, message):
-    async with session.ws_connect(CORE_WS, timeout=aiohttp.ClientWSTimeout(ws_close=10), max_msg_size=64 * 1024 * 1024) as ws:
+    async with session.ws_connect(CORE_WS, max_msg_size=64 * 1024 * 1024) as ws:
         first = await ws.receive_json(timeout=15)
         if first.get("type") == "auth_required":
             await ws.send_json({"type": "auth", "access_token": TOKEN})
@@ -263,7 +280,7 @@ async def connected_loop(session, state):
 async def main_loop():
     if not TOKEN:
         set_status("error", "Λείπει το SUPERVISOR_TOKEN")
-        return
+        raise SystemExit(1)
     async with aiohttp.ClientSession() as session:
         while True:
             state = load_json(STATE_FILE, {})
