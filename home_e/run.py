@@ -22,7 +22,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -277,11 +277,35 @@ async def connected_loop(session, state):
             backoff = min(60, backoff * 2)
 
 
+async def self_update(session, force=False):
+    """Ask the Supervisor to refresh the add-on store and, when a newer
+    home-e is published, update this add-on. The Supervisor restarts it."""
+    try:
+        await http_call(session, SUPERVISOR, {"method": "POST", "path": "/store/reload"})
+        info = await http_call(session, SUPERVISOR, {"method": "GET", "path": "/addons/self/info"})
+        data = json.loads(info["body"]).get("data", {})
+        slug = data.get("slug")
+        latest = data.get("version_latest")
+        if slug and (force or data.get("update_available")) and latest and latest != VERSION:
+            log.info("Νέα έκδοση %s διαθέσιμη, ενημέρωση…", latest)
+            await http_call(session, SUPERVISOR, {"method": "POST", "path": f"/store/addons/{slug}/update"})
+    except Exception as e:
+        log.warning("Έλεγχος ενημέρωσης απέτυχε: %s", e)
+
+
+async def update_loop(session):
+    await asyncio.sleep(60)
+    while True:
+        await self_update(session)
+        await asyncio.sleep(6 * 3600)
+
+
 async def main_loop():
     if not TOKEN:
         set_status("error", "Λείπει το SUPERVISOR_TOKEN")
         raise SystemExit(1)
     async with aiohttp.ClientSession() as session:
+        asyncio.create_task(update_loop(session))
         while True:
             state = load_json(STATE_FILE, {})
             if not state.get("token"):
