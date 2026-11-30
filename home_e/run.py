@@ -22,7 +22,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -131,6 +131,26 @@ async def ws_call(session, message):
         raise TimeoutError("Home Assistant did not answer")
 
 
+def _is_private_host(host):
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return host.endswith(".local")
+
+
+async def lan_call(session, payload):
+    """GET a device on the home network (e.g. a Shelly's local RPC API).
+    Only private addresses: the app can read local devices, nothing else."""
+    from urllib.parse import urlparse
+    url = str(payload.get("url", ""))
+    u = urlparse(url)
+    if u.scheme != "http" or not u.hostname or not _is_private_host(u.hostname):
+        raise ValueError("only http:// on the home network")
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as r:
+        return {"status": r.status, "body": (await r.text())[:200000]}
+
+
 seen_commands = {}
 
 
@@ -152,6 +172,8 @@ async def run_command(session, conn, cmd):
             out.update(ok=True, result=await http_call(session, CORE, payload))
         elif kind == "supervisor":
             out.update(ok=True, result=await http_call(session, SUPERVISOR, payload))
+        elif kind == "lan":
+            out.update(ok=True, result=await lan_call(session, payload))
         elif kind == "ws":
             out.update(ok=True, result=await ws_call(session, payload.get("message") or {}))
         else:
