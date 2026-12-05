@@ -1,5 +1,5 @@
 name: home-e
-version: "1.0.3"
+version: "1.0.4"
 slug: home_e
 description: Συνδέει το Home Assistant με την εφαρμογή home-e. Χωρίς Cloud, χωρίς token, χωρίς ανοιχτές θύρες.
 url: https://github.com/hopsmanbot/home-e-connector

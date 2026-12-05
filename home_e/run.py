@@ -22,7 +22,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -51,6 +51,7 @@ TOKEN = _supervisor_token()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [home-e] %(message)s")
 log = logging.getLogger("home-e")
 
+alive = {"at": time.time()}  # last sign of life from home-e (session or realtime traffic)
 status = {"state": "starting", "code": None, "location": None, "detail": "", "since": time.time()}
 
 
@@ -257,6 +258,7 @@ async def connected_loop(session, state):
                 if r.status != 200:
                     raise RuntimeError(f"session HTTP {r.status}")
                 sess = await r.json(content_type=None)
+            alive["at"] = time.time()
 
             for cmd in sess.get("pending", []):
                 asyncio.create_task(run_command(session, state, cmd))
@@ -283,6 +285,7 @@ async def connected_loop(session, state):
                         continue
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         last_rx = time.time()
+                        alive["at"] = last_rx
                         try:
                             data = json.loads(msg.data)
                         except ValueError:
@@ -322,12 +325,23 @@ async def update_loop(session):
         await asyncio.sleep(6 * 3600)
 
 
+async def liveness_watchdog():
+    """If nothing has been heard from home-e for 10 minutes while paired,
+    something is stuck: exit, and the Supervisor's watchdog restarts us."""
+    while True:
+        await asyncio.sleep(60)
+        if status["state"] in ("connected", "reconnecting") and time.time() - alive["at"] > 600:
+            log.error("Καμία επικοινωνία με το home-e για 10 λεπτά: επανεκκίνηση του πρόσθετου.")
+            os._exit(1)
+
+
 async def main_loop():
     if not TOKEN:
         set_status("error", "Λείπει το SUPERVISOR_TOKEN")
         raise SystemExit(1)
     async with aiohttp.ClientSession() as session:
         asyncio.create_task(update_loop(session))
+        asyncio.create_task(liveness_watchdog())
         while True:
             state = load_json(STATE_FILE, {})
             if not state.get("token"):
