@@ -22,7 +22,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -81,13 +81,14 @@ def server_base():
     return server.rstrip("/") + "/_api"
 
 
-def auth_headers():
-    return {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+def auth_headers(token=None):
+    return {"Authorization": f"Bearer {token or TOKEN}", "Content-Type": "application/json"}
 
 
-async def ha_info(session):
+async def ha_info(session, state=None):
+    core_token = (state or {}).get("core_token") or TOKEN
     try:
-        async with session.get(f"{CORE}/api/config", headers=auth_headers(), timeout=aiohttp.ClientTimeout(total=15)) as r:
+        async with session.get(f"{CORE}/api/config", headers=auth_headers(core_token), timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status == 200:
                 cfg = await r.json()
                 status["location"] = cfg.get("location_name")
@@ -99,7 +100,7 @@ async def ha_info(session):
 
 # ---------------------------------------------------------------- commands
 
-async def http_call(session, base, payload):
+async def http_call(session, base, payload, token=None):
     method = str(payload.get("method", "GET")).upper()
     path = str(payload.get("path", ""))
     if not path.startswith("/"):
@@ -108,18 +109,18 @@ async def http_call(session, base, payload):
     async with session.request(
         method,
         base + path,
-        headers=auth_headers(),
+        headers=auth_headers(token),
         data=None if body is None else json.dumps(body),
         timeout=aiohttp.ClientTimeout(total=110),
     ) as r:
         return {"status": r.status, "body": await r.text()}
 
 
-async def ws_call(session, message):
+async def ws_call(session, message, token=None):
     async with session.ws_connect(CORE_WS, max_msg_size=64 * 1024 * 1024) as ws:
         first = await ws.receive_json(timeout=15)
         if first.get("type") == "auth_required":
-            await ws.send_json({"type": "auth", "access_token": TOKEN})
+            await ws.send_json({"type": "auth", "access_token": token or TOKEN})
             ok = await ws.receive_json(timeout=15)
             if ok.get("type") != "auth_ok":
                 raise RuntimeError("Home Assistant auth failed")
@@ -170,13 +171,27 @@ async def run_command(session, conn, cmd):
     out = {"id": cid}
     try:
         if kind == "rest":
-            out.update(ok=True, result=await http_call(session, CORE, payload))
+            out.update(ok=True, result=await http_call(session, CORE, payload, conn.get("core_token") or TOKEN))
         elif kind == "supervisor":
-            out.update(ok=True, result=await http_call(session, SUPERVISOR, payload))
+            out.update(ok=True, result=await http_call(session, SUPERVISOR, payload, TOKEN))
         elif kind == "lan":
             out.update(ok=True, result=await lan_call(session, payload))
         elif kind == "ws":
-            out.update(ok=True, result=await ws_call(session, payload.get("message") or {}))
+            out.update(ok=True, result=await ws_call(session, payload.get("message") or {}, conn.get("core_token") or TOKEN))
+        elif kind == "ha_auth":
+            candidate = str(payload.get("token") or "").strip()
+            if len(candidate) < 40:
+                raise ValueError("Το Home Assistant access token δεν είναι έγκυρο.")
+            identity = await ws_call(session, {"type": "auth/current_user"}, candidate)
+            identity_data = identity.get("result") if isinstance(identity, dict) else None
+            if not identity.get("success") or not isinstance(identity_data, dict) or identity_data.get("is_admin") is not True:
+                raise PermissionError("Το token συνδέεται, αλλά δεν ανήκει σε διαχειριστή Home Assistant.")
+            probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, candidate)
+            if int(probe.get("status", 0)) != 200:
+                raise PermissionError("Το Home Assistant δεν επέτρεψε την πρόσβαση Core με αυτό το token.")
+            conn["core_token"] = candidate
+            save_state(conn)
+            out.update(ok=True, result={"isAdmin": True, "name": str(identity_data.get("name") or "")[:120]})
         else:
             out.update(ok=False, error=f"Άγνωστη εντολή: {kind}")
     except Exception as e:
@@ -214,7 +229,7 @@ async def pair(session, state):
     while True:
         try:
             body = {"installId": state["install_id"], "pairingCode": state["pairing_code"], "addonVersion": VERSION}
-            body.update(await ha_info(session))
+            body.update(await ha_info(session, state))
             async with session.post(
                 f"{server_base()}/connector/hello",
                 json=body,
