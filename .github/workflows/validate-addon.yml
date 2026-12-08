@@ -1,0 +1,31 @@
+name: Validate home-e add-on
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Python source
+        run: python -m py_compile home_e/run.py
+      - name: Check add-on version consistency
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          run_version = re.search(r'^VERSION = "([^"]+)"', Path("home_e/run.py").read_text(), re.M).group(1)
+          config_version = re.search(r'^version: "([^"]+)"', Path("home_e/config.yaml").read_text(), re.M).group(1)
+          assert run_version == config_version, (run_version, config_version)
+          print(f"Validated home-e {run_version}")
+          PY
