@@ -1,7 +1,7 @@
 # home-e για Home Assistant
 
 Πρόσθετο (add-on) που συνδέει το Home Assistant με την εφαρμογή **home-e**:
-χωρίς Home Assistant Cloud, χωρίς token, χωρίς άνοιγμα θυρών στο router.
+χωρίς Home Assistant Cloud και χωρίς άνοιγμα θυρών στο router. Για λειτουργίες διαχειριστή του Marketplace απαιτείται μία φορά ξεχωριστό Home Assistant access token, το οποίο αποθηκεύεται τοπικά στο Green.
 
 ## Εγκατάσταση
 
