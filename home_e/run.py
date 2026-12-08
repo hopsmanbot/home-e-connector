@@ -257,7 +257,7 @@ async def connected_loop(session, state):
     while True:
         try:
             body = {"addonVersion": VERSION}
-            body.update(await ha_info(session))
+            body.update(await ha_info(session, state))
             async with session.post(
                 f"{server_base()}/connector/session",
                 headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"},
