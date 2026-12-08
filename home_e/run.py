@@ -1,9 +1,8 @@
 """home-e connector for Home Assistant.
 
 Keeps an OUTBOUND, encrypted realtime connection from this Home Assistant to
-the home-e app, receives commands on it, runs them against Home Assistant
-(REST API, WebSocket API, Supervisor API) with the add-on's own Supervisor
-token, and posts each result back. Nothing is opened on the router.
+the home-e app, receives commands on it, runs Home Assistant Core calls with a separately verified administrator token,
+keeps the Supervisor token for Supervisor operations, and posts each result back. Nothing is opened on the router.
 
 Pairing: while unpaired, the add-on announces itself to home-e with a random
 install id and a 6-digit code. The owner confirms it in the home-e app (found
