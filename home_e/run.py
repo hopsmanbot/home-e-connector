@@ -184,18 +184,48 @@ async def run_command(session, conn, cmd):
                 raise ValueError("Το Home Assistant access token δεν είναι έγκυρο.")
             identity = await ws_call(session, {"type": "auth/current_user"}, candidate)
             identity_data = identity.get("result") if isinstance(identity, dict) else None
-            if not identity.get("success") or not isinstance(identity_data, dict) or identity_data.get("is_admin") is not True:
-                raise PermissionError("Το token συνδέεται, αλλά δεν ανήκει σε διαχειριστή Home Assistant.")
+            if not identity.get("success"):
+                detail = identity.get("error") or {}
+                reason = (detail.get("message") or detail.get("code")) if isinstance(detail, dict) else str(detail)
+                raise PermissionError("Το Home Assistant απέρριψε το auth/current_user: " + str(reason or "χωρίς επιπλέον λεπτομέρεια") + ". Έλεγξε ότι το token είναι ολόκληρο, ενεργό και από το σωστό προφίλ.")
+            if not isinstance(identity_data, dict):
+                raise RuntimeError("Το Home Assistant απάντησε χωρίς στοιχεία χρήστη στο auth/current_user.")
+            if identity_data.get("is_admin") is not True:
+                username = str(identity_data.get("name") or "ο συγκεκριμένος χρήστης")
+                raise PermissionError("Το token είναι έγκυρο, αλλά ο χρήστης «" + username + "» δεν έχει δικαιώματα διαχειριστή. Χρειάζεται token από λογαριασμό Administrator.")
             probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, candidate)
-            if int(probe.get("status", 0)) != 200:
-                raise PermissionError("Το Home Assistant δεν επέτρεψε την πρόσβαση Core με αυτό το token.")
+            probe_status = int(probe.get("status", 0))
+            if probe_status != 200:
+                detail = str(probe.get("body") or "")[:700]
+                if probe_status == 401:
+                    raise PermissionError("Το WebSocket αποδέχτηκε το token, αλλά το REST API επέστρεψε HTTP 401. Πιθανό ανακληθέν/ασυνεπές token ή πρόβλημα συνεδρίας. Δημιούργησε νέο token. Λεπτομέρεια: " + detail)
+                if probe_status == 403:
+                    raise PermissionError("Το REST API επέστρεψε HTTP 403: ανεπαρκή δικαιώματα στο Core API. Λεπτομέρεια: " + detail)
+                raise RuntimeError("Έλεγχος REST API απέτυχε με HTTP " + str(probe_status) + ". Λεπτομέρεια: " + detail)
             conn["core_token"] = candidate
             save_state(conn)
             out.update(ok=True, result={"isAdmin": True, "name": str(identity_data.get("name") or "")[:120]})
         else:
             out.update(ok=False, error=f"Άγνωστη εντολή: {kind}")
     except Exception as e:
-        out.update(ok=False, error=f"{type(e).__name__}: {e}"[:3900])
+        # Diagnostics identify the failing subsystem and next check; never log credentials.
+        raw = str(e)
+        if payload.get("token"):
+            raw = raw.replace(str(payload.get("token")), "[κρυφό token]")
+        if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+            detail = "Έληξε ο χρόνος αναμονής. Έλεγξε ότι το Home Assistant Green είναι ενεργό και ότι το πρόσθετο έχει πρόσβαση στο Core."
+        elif isinstance(e, aiohttp.ClientConnectorError):
+            detail = "Αδυναμία σύνδεσης στο υποσύστημα " + str(kind) + ": " + raw + ". Έλεγξε δίκτυο, DNS και διαθεσιμότητα Home Assistant."
+        elif isinstance(e, aiohttp.ClientResponseError):
+            detail = "HTTP " + str(e.status) + " από " + str(kind) + ": " + str(e.message) + ". Έλεγξε δικαιώματα και διαθεσιμότητα υπηρεσίας."
+        elif isinstance(e, PermissionError) or "auth" in raw.lower() or "token" in raw.lower():
+            detail = "Αποτυχία ελέγχου πρόσβασης (" + str(kind) + "): " + raw + ". Έλεγξε token, λογαριασμό και δικαιώματα."
+        elif isinstance(e, ValueError):
+            detail = "Μη έγκυρα δεδομένα εντολής (" + str(kind) + "): " + raw + ". Έλεγξε τις παραμέτρους."
+        else:
+            detail = "Αποτυχία στο υποσύστημα " + str(kind) + ": " + type(e).__name__ + ": " + raw + ". Έλεγξε την κατάσταση του Home Assistant και τα αρχεία καταγραφής του πρόσθετου."
+        log.warning("Εντολή %s απέτυχε (%s): %s", kind, type(e).__name__, detail[:1000])
+        out.update(ok=False, error=detail[:3900])
     for attempt in range(4):
         try:
             async with session.post(
