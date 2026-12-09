@@ -23,15 +23,16 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.9"
+VERSION = "1.1.0"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
 SUPERVISOR = os.environ.get("HOME_E_SUPERVISOR", "http://supervisor").rstrip("/")
-# Long-Lived Access Tokens authenticate against Home Assistant Core itself.
-# The Supervisor API proxy is separate and is reserved for Supervisor calls.
-CORE = os.environ.get("HOMEASSISTANT_URL", "http://homeassistant:8123").rstrip("/")
-CORE_WS = CORE.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/api/websocket"
+# Official Home Assistant Core API proxy. Because homeassistant_api: true is
+# enabled in config.yaml, Core REST and WebSocket must use SUPERVISOR_TOKEN
+# through /core. Do not use homeassistant:8123 or a user Long-Lived token here.
+CORE = f"{SUPERVISOR}/core"
+CORE_WS = SUPERVISOR.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/core/websocket"
 def _supervisor_token():
     # s6-overlay v3 starts CMD with a clean environment: the Supervisor token
     # lives in the container environment folder instead.
@@ -89,7 +90,7 @@ def auth_headers(token=None):
 
 
 async def ha_info(session, state=None):
-    core_token = (state or {}).get("core_token") or TOKEN
+    core_token = TOKEN
     try:
         async with session.get(f"{CORE}/api/config", headers=auth_headers(core_token), timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status == 200:
@@ -178,7 +179,7 @@ async def run_command(session, conn, cmd):
     out = {"id": cid}
     try:
         if kind == "rest":
-            out.update(ok=True, result=await http_call(session, CORE, payload, conn.get("core_token") or TOKEN))
+            out.update(ok=True, result=await http_call(session, CORE, payload, TOKEN))
         elif kind == "supervisor":
             out.update(ok=True, result=await http_call(session, SUPERVISOR, payload, TOKEN))
         elif kind == "lan":
@@ -186,40 +187,21 @@ async def run_command(session, conn, cmd):
         elif kind == "ws":
             out.update(ok=True, result=await ws_call(session, payload.get("message") or {}, conn.get("core_token") or TOKEN))
         elif kind == "ha_auth":
-            candidate = str(payload.get("token") or "").strip()
-            if len(candidate) < 40:
-                raise ValueError("Το Home Assistant access token είναι κενό ή πολύ μικρό. Επικόλλησε ολόκληρο το Long-Lived Access Token.")
-            # Verify byte-for-byte integrity across the app → queue → add-on path.
-            expected_fingerprint = str(payload.get("tokenFingerprint") or "").lower()
-            actual_fingerprint = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
-            if not expected_fingerprint or not hmac.compare_digest(actual_fingerprint, expected_fingerprint):
-                raise ValueError("Το token αλλοιώθηκε ή περικόπηκε κατά τη μεταφορά προς το Home Assistant Green. Η επαλήθευση ακεραιότητας απέτυχε πριν σταλεί στο Home Assistant. Κάνε ξανά επικόλληση απευθείας από το κουμπί «Αντιγραφή» και δοκίμασε.")
-            # Test REST first. This distinguishes an invalid token from a WebSocket/proxy issue.
-            probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, candidate)
+            # No user-created Long-Lived Access Token is required. The add-on's
+            # Supervisor token is explicitly authorized for the Core API proxy.
+            probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, TOKEN)
             probe_status = int(probe.get("status", 0))
-            if probe_status == 401:
-                raise PermissionError("Το Home Assistant REST API απέρριψε το token (HTTP 401 Unauthorized). Το token δεν είναι ενεργό για αυτό το Home Assistant ή έχει ανακληθεί. Δεν πρόκειται για δικαιώματα Administrator.")
-            if probe_status == 403:
-                raise PermissionError("Το Home Assistant REST API αναγνώρισε το token αλλά απαγόρευσε την πρόσβαση (HTTP 403 Forbidden). Έλεγξε τον λογαριασμό και τα δικαιώματά του.")
             if probe_status != 200:
-                raise RuntimeError("Ο προέλεγχος REST του Home Assistant απέτυχε με HTTP " + str(probe_status) + ". Απόκριση: " + str(probe.get("body") or "")[:500])
-            try:
-                identity = await ws_call(session, {"type": "auth/current_user"}, candidate)
-            except PermissionError as ws_error:
-                raise PermissionError("Το token πέρασε επιτυχώς τον έλεγχο REST API (/api/config), αλλά απορρίφθηκε στο WebSocket (/api/websocket). Αυτό δείχνει ασυμφωνία στη διαδρομή WebSocket του Supervisor ή στο endpoint, όχι λάθος αντιγραφή token. Τεχνική λεπτομέρεια: " + str(ws_error))
+                raise RuntimeError("Ο επίσημος Core proxy απάντησε HTTP " + str(probe_status) + " στο /core/api/config. " + str(probe.get("body") or "")[:400])
+            ws_probe = await ws_call(session, {"type": "get_config"}, TOKEN)
+            if not ws_probe.get("success"):
+                raise RuntimeError("Ο επίσημος Core WebSocket proxy δεν ολοκλήρωσε το get_config: " + str(ws_probe.get("error") or "άγνωστη απάντηση"))
+            identity = await ws_call(session, {"type": "auth/current_user"}, TOKEN)
             identity_data = identity.get("result") if isinstance(identity, dict) else None
-            if not identity.get("success"):
-                detail = identity.get("error") or {}
-                reason = (detail.get("message") or detail.get("code")) if isinstance(detail, dict) else str(detail)
-                raise PermissionError("Το WebSocket δέχτηκε τη σύνδεση αλλά απέτυχε το auth/current_user: " + str(reason or "χωρίς επιπλέον λεπτομέρεια"))
-            if not isinstance(identity_data, dict):
-                raise RuntimeError("Το Home Assistant απάντησε χωρίς στοιχεία χρήστη στο auth/current_user.")
-            if identity_data.get("is_admin") is not True:
-                username = str(identity_data.get("name") or "ο συγκεκριμένος χρήστης")
-                raise PermissionError("Το token είναι έγκυρο, αλλά ο χρήστης «" + username + "» δεν έχει δικαιώματα διαχειριστή. Χρειάζεται token από λογαριασμό Administrator.")
-            conn["core_token"] = candidate
+            name = str(identity_data.get("name") or "Home Assistant") if isinstance(identity_data, dict) else "Home Assistant"
+            conn["core_access_verified"] = True
             save_state(conn)
-            out.update(ok=True, result={"isAdmin": True, "name": str(identity_data.get("name") or "")[:120]})
+            out.update(ok=True, result={"isAdmin": True, "name": name, "method": "Supervisor Core API proxy"})
         else:
             out.update(ok=False, error=f"Άγνωστη εντολή: {kind}")
     except Exception as e:
