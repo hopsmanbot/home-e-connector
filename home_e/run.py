@@ -301,7 +301,8 @@ async def connected_loop(session, state):
                     save_state(state)
                     return
                 if r.status != 200:
-                    raise RuntimeError(f"session HTTP {r.status}")
+                    response_text = (await r.text())[:500]
+                    raise RuntimeError("Η εφαρμογή home-e απάντησε με HTTP " + str(r.status) + " κατά την ανανέωση συνεδρίας. Απόκριση: " + response_text)
                 sess = await r.json(content_type=None)
             alive["at"] = time.time()
 
@@ -341,8 +342,25 @@ async def connected_loop(session, state):
                                 asyncio.create_task(run_command(session, state, payload))
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
                         raise RuntimeError("η σύνδεση έκλεισε")
+        except aiohttp.ClientConnectorError as e:
+            reason = "Δεν μπορεί να συνδεθεί με τον διακομιστή home-e: " + str(e) + ". Έλεγξε σύνδεση Internet, DNS και αν είναι προσβάσιμο το home-e.floot.app."
+            set_status("reconnecting", reason + " Νέα προσπάθεια σε " + str(backoff) + "s.")
+            log.warning(reason)
+            await asyncio.sleep(backoff)
+        except asyncio.TimeoutError:
+            reason = "Έληξε ο χρόνος αναμονής από τον διακομιστή home-e. Ελέγχεται ξανά η σύνδεση."
+            set_status("reconnecting", reason + " Νέα προσπάθεια σε " + str(backoff) + "s.")
+            log.warning(reason)
+            await asyncio.sleep(backoff)
+        except aiohttp.WSServerHandshakeError as e:
+            reason = "Απέτυχε η χειραψία WebSocket με το realtime: HTTP " + str(e.status) + ". Πιθανό πρόβλημα συνεδρίας ή υπηρεσίας realtime."
+            set_status("reconnecting", reason + " Νέα προσπάθεια σε " + str(backoff) + "s.")
+            log.warning(reason)
+            await asyncio.sleep(backoff)
         except Exception as e:
-            set_status("reconnecting", f"Επανασύνδεση σε {backoff}s ({e})")
+            reason = "Σφάλμα σύνδεσης (" + type(e).__name__ + "): " + str(e) + ". Το πρόσθετο θα επανασυνδεθεί αυτόματα."
+            set_status("reconnecting", reason + " Νέα προσπάθεια σε " + str(backoff) + "s.")
+            log.exception("Αναλυτικό σφάλμα σύνδεσης home-e")
             await asyncio.sleep(backoff)
             backoff = min(60, backoff * 2)
 
