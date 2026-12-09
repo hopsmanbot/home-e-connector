@@ -12,6 +12,8 @@ here). The add-on then receives its private connector token.
 
 import asyncio
 import json
+import hashlib
+import hmac
 import logging
 import os
 import secrets
@@ -21,7 +23,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -184,27 +186,35 @@ async def run_command(session, conn, cmd):
         elif kind == "ha_auth":
             candidate = str(payload.get("token") or "").strip()
             if len(candidate) < 40:
-                raise ValueError("Το Home Assistant access token δεν είναι έγκυρο.")
-            identity = await ws_call(session, {"type": "auth/current_user"}, candidate)
+                raise ValueError("Το Home Assistant access token είναι κενό ή πολύ μικρό. Επικόλλησε ολόκληρο το Long-Lived Access Token.")
+            # Verify byte-for-byte integrity across the app → queue → add-on path.
+            expected_fingerprint = str(payload.get("tokenFingerprint") or "").lower()
+            actual_fingerprint = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+            if not expected_fingerprint or not hmac.compare_digest(actual_fingerprint, expected_fingerprint):
+                raise ValueError("Το token αλλοιώθηκε ή περικόπηκε κατά τη μεταφορά προς το Home Assistant Green. Η επαλήθευση ακεραιότητας απέτυχε πριν σταλεί στο Home Assistant. Κάνε ξανά επικόλληση απευθείας από το κουμπί «Αντιγραφή» και δοκίμασε.")
+            # Test REST first. This distinguishes an invalid token from a WebSocket/proxy issue.
+            probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, candidate)
+            probe_status = int(probe.get("status", 0))
+            if probe_status == 401:
+                raise PermissionError("Το Home Assistant REST API απέρριψε το token (HTTP 401 Unauthorized). Το token δεν είναι ενεργό για αυτό το Home Assistant ή έχει ανακληθεί. Δεν πρόκειται για δικαιώματα Administrator.")
+            if probe_status == 403:
+                raise PermissionError("Το Home Assistant REST API αναγνώρισε το token αλλά απαγόρευσε την πρόσβαση (HTTP 403 Forbidden). Έλεγξε τον λογαριασμό και τα δικαιώματά του.")
+            if probe_status != 200:
+                raise RuntimeError("Ο προέλεγχος REST του Home Assistant απέτυχε με HTTP " + str(probe_status) + ". Απόκριση: " + str(probe.get("body") or "")[:500])
+            try:
+                identity = await ws_call(session, {"type": "auth/current_user"}, candidate)
+            except PermissionError as ws_error:
+                raise PermissionError("Το token πέρασε επιτυχώς τον έλεγχο REST API (/api/config), αλλά απορρίφθηκε στο WebSocket (/api/websocket). Αυτό δείχνει ασυμφωνία στη διαδρομή WebSocket του Supervisor ή στο endpoint, όχι λάθος αντιγραφή token. Τεχνική λεπτομέρεια: " + str(ws_error))
             identity_data = identity.get("result") if isinstance(identity, dict) else None
             if not identity.get("success"):
                 detail = identity.get("error") or {}
                 reason = (detail.get("message") or detail.get("code")) if isinstance(detail, dict) else str(detail)
-                raise PermissionError("Το Home Assistant απέρριψε το auth/current_user: " + str(reason or "χωρίς επιπλέον λεπτομέρεια") + ". Έλεγξε ότι το token είναι ολόκληρο, ενεργό και από το σωστό προφίλ.")
+                raise PermissionError("Το WebSocket δέχτηκε τη σύνδεση αλλά απέτυχε το auth/current_user: " + str(reason or "χωρίς επιπλέον λεπτομέρεια"))
             if not isinstance(identity_data, dict):
                 raise RuntimeError("Το Home Assistant απάντησε χωρίς στοιχεία χρήστη στο auth/current_user.")
             if identity_data.get("is_admin") is not True:
                 username = str(identity_data.get("name") or "ο συγκεκριμένος χρήστης")
                 raise PermissionError("Το token είναι έγκυρο, αλλά ο χρήστης «" + username + "» δεν έχει δικαιώματα διαχειριστή. Χρειάζεται token από λογαριασμό Administrator.")
-            probe = await http_call(session, CORE, {"method": "GET", "path": "/api/config"}, candidate)
-            probe_status = int(probe.get("status", 0))
-            if probe_status != 200:
-                detail = str(probe.get("body") or "")[:700]
-                if probe_status == 401:
-                    raise PermissionError("Το WebSocket αποδέχτηκε το token, αλλά το REST API επέστρεψε HTTP 401. Πιθανό ανακληθέν/ασυνεπές token ή πρόβλημα συνεδρίας. Δημιούργησε νέο token. Λεπτομέρεια: " + detail)
-                if probe_status == 403:
-                    raise PermissionError("Το REST API επέστρεψε HTTP 403: ανεπαρκή δικαιώματα στο Core API. Λεπτομέρεια: " + detail)
-                raise RuntimeError("Έλεγχος REST API απέτυχε με HTTP " + str(probe_status) + ". Λεπτομέρεια: " + detail)
             conn["core_token"] = candidate
             save_state(conn)
             out.update(ok=True, result={"isAdmin": True, "name": str(identity_data.get("name") or "")[:120]})
