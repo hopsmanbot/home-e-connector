@@ -21,7 +21,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
@@ -222,7 +222,10 @@ async def run_command(session, conn, cmd):
         elif isinstance(e, aiohttp.ClientResponseError):
             detail = "HTTP " + str(e.status) + " από " + str(kind) + ": " + str(e.message) + ". Έλεγξε δικαιώματα και διαθεσιμότητα υπηρεσίας."
         elif isinstance(e, PermissionError) or "auth" in raw.lower() or "token" in raw.lower():
-            detail = "Αποτυχία ελέγχου πρόσβασης (" + str(kind) + "): " + raw + ". Έλεγξε token, λογαριασμό και δικαιώματα."
+            if "invalid access" in raw.lower():
+                detail = "Το Home Assistant δεν αναγνώρισε το Long-Lived Access Token. Το token είναι πιθανότατα λανθασμένο, ανακλημένο ή δημιουργήθηκε σε διαφορετικό Home Assistant. Δημιούργησε νέο από το Προφίλ Home Assistant → Ασφάλεια → Long-Lived Access Tokens, αντέγραψέ το ολόκληρο χωρίς εισαγωγικά και δοκίμασε ξανά. Μην κοινοποιήσεις το token."
+            else:
+                detail = "Αποτυχία ελέγχου πρόσβασης (" + str(kind) + "): " + raw + ". Έλεγξε token, λογαριασμό και δικαιώματα."
         elif isinstance(e, ValueError):
             detail = "Μη έγκυρα δεδομένα εντολής (" + str(kind) + "): " + raw + ". Έλεγξε τις παραμέτρους."
         else:
