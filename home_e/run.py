@@ -122,7 +122,8 @@ async def ws_call(session, message, token=None):
             await ws.send_json({"type": "auth", "access_token": token or TOKEN})
             ok = await ws.receive_json(timeout=15)
             if ok.get("type") != "auth_ok":
-                raise RuntimeError("Home Assistant auth failed")
+                detail = str(ok.get("message") or ok.get("code") or ok.get("type") or "Άγνωστη απάντηση")
+                raise PermissionError("Το Home Assistant απέρριψε την αυθεντικοποίηση WebSocket: " + detail)
         await ws.send_json({**message, "id": 1})
         deadline = time.time() + 100
         while time.time() < deadline:
