@@ -27,9 +27,11 @@ VERSION = "1.0.8"
 DATA_DIR = os.environ.get("HOME_E_DATA", "/data")
 OPTIONS_FILE = f"{DATA_DIR}/options.json"
 STATE_FILE = f"{DATA_DIR}/home_e.json"
-SUPERVISOR = os.environ.get("HOME_E_SUPERVISOR", "http://supervisor")
-CORE = f"{SUPERVISOR}/core"
-CORE_WS = SUPERVISOR.replace("http", "ws", 1) + "/core/websocket"
+SUPERVISOR = os.environ.get("HOME_E_SUPERVISOR", "http://supervisor").rstrip("/")
+# Long-Lived Access Tokens authenticate against Home Assistant Core itself.
+# The Supervisor API proxy is separate and is reserved for Supervisor calls.
+CORE = os.environ.get("HOMEASSISTANT_URL", "http://homeassistant:8123").rstrip("/")
+CORE_WS = CORE.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/api/websocket"
 def _supervisor_token():
     # s6-overlay v3 starts CMD with a clean environment: the Supervisor token
     # lives in the container environment folder instead.
